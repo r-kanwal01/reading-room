@@ -629,38 +629,47 @@ ov.addEventListener('click',e=>{if(e.target===ov)close()});
 render();
 if(!STAT.some(s=>s[0]===tab)&&tab!=='an'&&tab!=='rc'&&tab!=='pl'){tab='read';render()}
 sync('');
-/* ---------- on-device storage + GitHub gist sync ---------- */
+/* ---------- on-device storage + private GitHub repo sync ---------- */
 const FILE='reading-room-data.json';
 const idb=(()=>{let p;const db=()=>p||(p=new Promise((res,rej)=>{const r=indexedDB.open('reading-room',1);r.onupgradeneeded=()=>r.result.createObjectStore('kv');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)}));
   const tx=(m,f)=>db().then(d=>new Promise((res,rej)=>{const t=d.transaction('kv',m),q=f(t.objectStore('kv'));t.oncomplete=()=>res(q&&q.result);t.onerror=()=>rej(t.error)}));
   return{get:k=>tx('readonly',s=>s.get(k)),set:(k,v)=>tx('readwrite',s=>s.put(v,k)),del:k=>tx('readwrite',s=>s.delete(k))}})();
-let cfg={token:'',gist:'',sha:'',login:'',last:0,dirty:false},pushT=null,busy=false;
+const BLANK={token:'',repo:'',sha:'',login:'',last:0,dirty:false};
+let cfg={...BLANK},pushT=null,busy=false,moved=false;
 const saveCfg=()=>idb.set('cfg',cfg).catch(()=>{});
 const cache=()=>idb.set('state',state).catch(()=>sync('Could not save on this device'));
-async function gh(path,opt={}){
-  const r=await fetch('https://api.github.com'+path,{...opt,cache:'no-store',headers:{Authorization:'Bearer '+cfg.token,Accept:'application/vnd.github+json',...(opt.body?{'Content-Type':'application/json'}:{})}});
+const API='https://api.github.com';
+async function gh(path,opt={},accept){
+  const r=await fetch(API+path,{...opt,cache:'no-store',headers:{Authorization:'Bearer '+cfg.token,Accept:accept||'application/vnd.github+json',...(opt.body?{'Content-Type':'application/json'}:{})}});
   if(!r.ok){const e=new Error('GitHub '+r.status);e.status=r.status;throw e}
-  return r.status===204?null:r.json();
+  return r;
 }
-async function latestSha(){const c=await gh('/gists/'+cfg.gist+'/commits?per_page=1');return c[0]&&c[0].version}
+const fpath=()=>'/repos/'+cfg.repo+'/contents/'+FILE;
+async function latestSha(){try{return (await (await gh(fpath(),{},'application/vnd.github.object+json')).json()).sha}catch(e){if(e.status===404)return null;throw e}}
 async function fetchRemote(){
-  const g=await gh('/gists/'+cfg.gist),f=g.files&&g.files[FILE];if(!f)return null;
-  const txt=f.truncated?await (await fetch(f.raw_url,{cache:'no-store'})).text():f.content;
-  const d=JSON.parse(txt);return d&&Array.isArray(d.books)?d:null;
+  try{const d=JSON.parse(await (await gh(fpath(),{},'application/vnd.github.raw+json')).text());return d&&Array.isArray(d.books)?d:null}
+  catch(e){if(e.status===404)return null;throw e}
+}
+function b64(str){const b=new TextEncoder().encode(str);let s='';for(let i=0;i<b.length;i+=0x8000)s+=String.fromCharCode.apply(null,b.subarray(i,i+0x8000));return btoa(s)}
+async function putRemote(sha){
+  const body={message:'Reading Room update '+new Date().toISOString().slice(0,16).replace('T',' '),content:b64(JSON.stringify(state))};if(sha)body.sha=sha;
+  const j=await (await gh(fpath(),{method:'PUT',body:JSON.stringify(body)})).json();
+  cfg.sha=j.content&&j.content.sha||'';cfg.dirty=false;stamp();
 }
 function syncErr(e){
   if(!navigator.onLine){sync('Offline · saved on this device');return}
-  if(e&&e.status===401){sync('Sync paused: token expired');return}
-  if(e&&e.status===404){sync('Sync paused: data file not found');return}
+  if(e&&(e.status===401))return sync('Sync paused: token expired or deleted');
+  if(e&&(e.status===403||e.status===404))return sync('Sync paused: token cannot reach the data repository');
   sync('Sync failed · will retry');
 }
 function stamp(){cfg.last=Date.now();saveCfg()}
 async function pull(){
-  if(!cfg.token||!cfg.gist||busy||!navigator.onLine)return;
+  if(!cfg.token||!cfg.repo||busy||!navigator.onLine)return;
   busy=true;
   try{
     const sha=await latestSha();
-    if(sha&&sha!==cfg.sha){
+    if(!sha){busy=false;return push()}
+    if(sha!==cfg.sha){
       const r=await fetchRemote();
       if(r&&(r.updated||0)>=(state.updated||0)){state=r;cache();cfg.dirty=false;render()}
       cfg.sha=sha;
@@ -671,7 +680,7 @@ async function pull(){
   }catch(e){busy=false;syncErr(e)}
 }
 async function push(){
-  if(!cfg.token||!cfg.gist){sync('Saved on this device');return}
+  if(!cfg.token||!cfg.repo){sync('Saved on this device');return}
   cfg.dirty=true;saveCfg();
   if(!navigator.onLine){sync('Offline · will sync later');return}
   if(busy){clearTimeout(pushT);pushT=setTimeout(push,1500);return}
@@ -682,8 +691,7 @@ async function push(){
       const r=await fetchRemote();
       if(r&&(r.updated||0)>(state.updated||0)){state=r;cache();cfg.sha=sha;cfg.dirty=false;saveCfg();busy=false;render();sync('Loaded newer changes from your other device');return}
     }
-    const g=await gh('/gists/'+cfg.gist,{method:'PATCH',body:JSON.stringify({files:{[FILE]:{content:JSON.stringify(state)}}})});
-    cfg.sha=g.history&&g.history[0]?g.history[0].version:'';cfg.dirty=false;stamp();busy=false;sync('Synced');
+    await putRemote(sha);busy=false;sync('Synced');
   }catch(e){busy=false;syncErr(e)}
 }
 function save(ms){
@@ -691,29 +699,38 @@ function save(ms){
   cache();render();sync(cfg.token?'Saving…':'Saved on this device');
   if(cfg.token){cfg.dirty=true;saveCfg();clearTimeout(pushT);pushT=setTimeout(push,ms||1500)}
 }
-async function connect(token){
-  const old=cfg.token;cfg.token=token;
+async function connect(token,repo){
+  const old={...cfg};cfg={...BLANK,token};
   try{
-    const u=await gh('/user');cfg.login=u.login;
-    let id=null;
-    for(let p=1;p<=10&&!id;p++){const L=await gh('/gists?per_page=100&page='+p);const g=L.find(x=>x.files&&x.files[FILE]);if(g)id=g.id;if(L.length<100)break}
-    if(id){
-      cfg.gist=id;const r=await fetchRemote();
+    const u=await (await gh('/user')).json();cfg.login=u.login;
+    repo=(repo||'').trim().replace(/^https?:\/\/github\.com\//,'').replace(/\/$/,'')||u.login+'/reading-room-data';
+    if(!repo.includes('/'))repo=u.login+'/'+repo;
+    cfg.repo=repo;
+    let info;try{info=await (await gh('/repos/'+repo)).json()}catch(e){if(e.status===404){const x=new Error('norepo');x.status=404;throw x}throw e}
+    if(!info.private){const x=new Error('public');x.code='public';throw x}
+    const sha=await latestSha();
+    if(sha){
+      const r=await fetchRemote();cfg.sha=sha;
       if(r&&(!state.books.length||(r.updated||0)>=(state.updated||0))){state=r;cache()}
-      cfg.sha=await latestSha();saveCfg();render();
-      if(r&&(r.updated||0)<(state.updated||0))await push();
-      return 'Connected. Your library is linked to '+cfg.login+'’s GitHub.';
-    }
-    const g=await gh('/gists',{method:'POST',body:JSON.stringify({public:false,description:'Reading Room data (private)',files:{[FILE]:{content:JSON.stringify(state)}}})});
-    cfg.gist=g.id;cfg.sha=g.history&&g.history[0]?g.history[0].version:'';stamp();render();
-    return 'Connected. A private data file was created in '+cfg.login+'’s GitHub.';
-  }catch(e){cfg.token=old;throw e}
+      else await putRemote(sha);
+    }else await putRemote(null);
+    stamp();render();
+    return 'Connected. Your library is saved in the private repository '+repo+'.';
+  }catch(e){cfg=old;throw e}
 }
 function syncPanel(msg){
   const on=!!cfg.token;
   open('<h2 tabindex="-1" style="font-size:28px;padding-right:40px">Sync and backup</h2>'+
-  (on?'<div class="q"><h3>Linked to GitHub</h3><p>Account: <b>'+esc(cfg.login||'—')+'</b><br><span class="mute">'+(cfg.last?'Last synced '+new Date(cfg.last).toLocaleString():'Not synced yet')+'</span></p><div class="acts"><button class="btn pri" data-syncnow>Sync now</button><button class="btn dan" data-unlink>Disconnect this device</button></div></div>'
-  :'<div class="q"><h3>Link your phone and computer</h3><p>Your books are saved in a private file in your GitHub account, and every device you link reads and saves there.</p><ol style="padding-left:20px;margin:10px 0"><li>Open <a href="https://github.com/settings/tokens/new?scopes=gist&amp;description=Reading%20Room" target="_blank" rel="noopener">GitHub’s new-token page</a> (it opens with the right box ticked: <b>gist</b>).</li><li>Choose an expiration (for example, one year), then tap <b>Generate token</b> at the bottom.</li><li>Copy the token and paste it here. Do the same on each device, with the same token or a new one.</li></ol><form id="tokf" style="display:grid;gap:10px"><label>GitHub token<input name="tok" type="password" autocomplete="off" placeholder="ghp_…" required></label><button class="btn pri" type="submit">Connect</button></form><p class="mute" style="font-size:13px">The token stays on this device only and can only read and write your gists.</p></div>')+
+  (moved?'<p class="err" style="color:var(--ink)">Sync now uses a private repository instead of a gist. Your books are safe on this device. Follow the steps below once to reconnect.</p>':'')+
+  (on?'<div class="q"><h3>Linked to GitHub</h3><p>Private repository: <b>'+esc(cfg.repo)+'</b><br><span class="mute">'+(cfg.last?'Last synced '+new Date(cfg.last).toLocaleString():'Not synced yet')+'</span></p><div class="acts"><button class="btn pri" data-syncnow>Sync now</button><button class="btn dan" data-unlink>Disconnect this device</button></div></div>'
+  :'<div class="q"><h3>Link your phone and computer</h3><p>Your books are saved in a private repository in your GitHub account that only you can open. Every device you link reads and saves there.</p><ol style="padding-left:20px;margin:10px 0">'+
+   '<li>Create a <b>private</b> repository called <b>reading-room-data</b> on <a href="https://github.com/new" target="_blank" rel="noopener">github.com/new</a> (skip if you already have it).</li>'+
+   '<li>Open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">GitHub’s new fine-grained token page</a>. Give it a name and an expiration.</li>'+
+   '<li>Under <b>Repository access</b>, choose <b>Only select repositories</b> and pick <b>reading-room-data</b>.</li>'+
+   '<li>Under <b>Permissions</b>, find <b>Contents</b> and set it to <b>Read and write</b>. Then tap <b>Generate token</b>.</li>'+
+   '<li>Copy the token and paste it here. Use the same token on each device.</li></ol>'+
+   '<form id="tokf" style="display:grid;gap:10px"><label>GitHub token<input name="tok" type="password" autocomplete="off" placeholder="github_pat_…" required></label><label>Data repository<input name="repo" autocomplete="off" placeholder="reading-room-data" value="'+esc(cfg.repo||'')+'"></label><button class="btn pri" type="submit">Connect</button></form>'+
+   '<p class="mute" style="font-size:13px">The token stays on this device and can only open that one repository.</p></div>')+
   '<p class="err" id="serr" role="status">'+esc(msg||'')+'</p>'+
   '<div class="q"><h3>Backup</h3><p class="mute">Keep a copy of your whole library as a file, or restore one.</p><div class="acts"><button class="btn" data-export>Download backup</button><label class="btn" style="display:inline-flex;align-items:center;font-weight:600">Restore from backup<input type="file" id="impf" accept=".json,application/json" hidden></label></div></div>'+
   '<div class="q"><h3>Add to your home screen</h3><p class="mute">iPhone: open this page in Safari, tap Share, then “Add to Home Screen”. Android: Chrome ⋮ menu, then “Install app” or “Add to Home screen”. Computer: in Chrome or Edge, click the install icon at the right of the address bar.</p></div>');
@@ -727,15 +744,15 @@ function importBackup(file){
 }
 document.addEventListener('submit',e=>{
   if(e.target.id!=='tokf')return;e.preventDefault();
-  const t=(new FormData(e.target).get('tok')||'').toString().trim(),b=e.target.querySelector('button');
+  const fd=new FormData(e.target),t=(fd.get('tok')||'').toString().trim(),rp=(fd.get('repo')||'').toString(),b=e.target.querySelector('button');
   if(!t)return;b.disabled=true;b.textContent='Connecting…';
-  connect(t).then(m=>{syncPanel(m);sync('Synced')}).catch(err=>{b.disabled=false;b.textContent='Connect';$('#serr').textContent=err&&err.status===401?'GitHub did not accept that token. Check you copied all of it.':'Could not reach GitHub. Check your connection and try again.'});
+  connect(t,rp).then(m=>{syncPanel(m);sync('Synced')}).catch(err=>{b.disabled=false;b.textContent='Connect';$('#serr').textContent=err&&err.code==='public'?'That repository is public. Make it private in its Settings, or create a new private one, then try again.':err&&err.status===401?'GitHub did not accept that token. Check you copied all of it.':err&&(err.status===404||err.status===403)?'The token cannot open that repository. Check the name, and that the token has access to it with Contents set to Read and write.':'Could not reach GitHub. Check your connection and try again.'});
 });
 document.addEventListener('click',e=>{
   const t=e.target.closest('button');if(!t)return;
   if(t.id==='syncBtn')return syncPanel();
   if('syncnow' in t.dataset){cfg.sha='';pull().then(()=>syncPanel())}
-  if('unlink' in t.dataset){if(t.dataset.sure){cfg={token:'',gist:'',sha:'',login:'',last:0,dirty:false};saveCfg();syncPanel('This device is disconnected. Your books stay here and in GitHub.');sync('Saved on this device')}else{t.dataset.sure=1;t.textContent='Tap again to disconnect'}}
+  if('unlink' in t.dataset){if(t.dataset.sure){cfg={...BLANK};saveCfg();syncPanel('This device is disconnected. Your books stay here and in GitHub.');sync('Saved on this device')}else{t.dataset.sure=1;t.textContent='Tap again to disconnect'}}
   if('export' in t.dataset)exportBackup();
 });
 document.addEventListener('change',e=>{if(e.target.id==='impf'&&e.target.files[0])importBackup(e.target.files[0])});
@@ -747,10 +764,10 @@ $('#inst').addEventListener('click',()=>{if(installEv){installEv.prompt();instal
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
 if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(()=>{});
 Promise.all([idb.get('state').catch(()=>null),idb.get('cfg').catch(()=>null)]).then(([s,c])=>{
-  if(c)cfg={...cfg,...c};
+  if(c){if(c.gist&&!c.repo){moved=true;cfg={...BLANK}}else cfg={...cfg,...c}}
   if(s&&Array.isArray(s.books))state=s;
   render();
-  if(cfg.token)pull();else if(!state.books.length)syncPanel();
+  if(moved){saveCfg();syncPanel()}else if(cfg.token)pull();else if(!state.books.length)syncPanel();
 });
 }
 </script></body></html>
